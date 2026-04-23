@@ -4,6 +4,7 @@ from .models import DDAInput, DDAResponse, AnalysisInput, AnalysisResponse
 from .rl_agent import agent
 import random
 import pandas as pd
+import numpy as np
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -26,19 +27,67 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+def _select_next_topic(dda_input: DDAInput) -> str:
+    """
+    Pilih topik secara deterministik (tidak random):
+    1) Jika topic_levels ada, pilih topik dengan level terendah.
+    2) Jika tidak ada, pilih topik dengan akurasi terendah dari session_logs.
+    3) Fallback ke topik terakhir atau "general".
+    """
+    if dda_input.topic_levels:
+        valid_levels = {
+            str(topic): int(level)
+            for topic, level in dda_input.topic_levels.items()
+            if topic is not None and str(topic).strip() != ""
+        }
+        if valid_levels:
+            return sorted(valid_levels.items(), key=lambda x: (x[1], x[0]))[0][0]
+
+    if dda_input.session_logs:
+        topic_stats = {}
+        for log in dda_input.session_logs:
+            topic = (log.topic or "general").strip() or "general"
+            if topic not in topic_stats:
+                topic_stats[topic] = {"correct": 0, "total": 0}
+            topic_stats[topic]["total"] += 1
+            if log.is_correct:
+                topic_stats[topic]["correct"] += 1
+
+        if topic_stats:
+            weakest_topic = min(
+                topic_stats.items(),
+                key=lambda x: (
+                    (x[1]["correct"] / x[1]["total"]) if x[1]["total"] > 0 else 0,
+                    x[0]
+                )
+            )[0]
+            return weakest_topic
+
+        last_topic = (dda_input.session_logs[-1].topic or "general").strip()
+        return last_topic if last_topic else "general"
+
+    return "general"
+
+
 @app.post("/recommend", response_model=DDAResponse)
 async def get_recommendation(dda_input: DDAInput):
-    # 1. Agen belajar dari jawaban terakhir
+    # 1. Agen belajar dari jawaban terakhir dengan topic levels
     agent.update_q_table(dda_input)
 
-    # 2. Agen memilih difficulty berikutnya
-    next_difficulty = agent.choose_action(dda_input)
+    # 2. Pilih topik secara deterministik agar sesuai topic bank soal peserta
+    next_topic = _select_next_topic(dda_input)
 
-    # 3. Pilih topik berikutnya (logika sederhana untuk contoh ini)
-    available_topics = list(set(log.topic for log in dda_input.session_logs)) if dda_input.session_logs else ["general"]
-    next_topic = random.choice(available_topics)
+    # 3. Pilih difficulty berikutnya berdasarkan state (accuracy, topic_level)
+    next_difficulty = agent.choose_action(dda_input, next_topic)
 
-    return DDAResponse(next_difficulty=next_difficulty, next_topic=next_topic)
+    # 4. Dapatkan insight topic level yang direkomendasikan
+    _, topic_level = agent.get_topic_recommendation(dda_input, next_topic)
+
+    return DDAResponse(
+        next_difficulty=next_difficulty,
+        next_topic=next_topic,
+        recommended_topic_level=topic_level
+    )
 
 
 def _plot_to_base64(fig) -> str:
@@ -69,15 +118,19 @@ async def analyze(input: AnalysisInput):
         # Gunakan non_dda_difficulty untuk Non-DDA, dda_difficulty untuk DDA
         if l.used_dda:
             difficulty = l.dda_difficulty if l.dda_difficulty is not None else 'n/a'
+            topic = l.dda_topic if l.dda_topic is not None else 'n/a'
         else:
             difficulty = l.non_dda_difficulty if l.non_dda_difficulty is not None else 'n/a'
+            topic = l.non_dda_topic if l.non_dda_topic is not None else 'n/a'
         
         logs.append({
             'created_at': l.created_at,
             'difficulty': difficulty,
+            'topic': topic,
             'previous_score': l.previous_score if l.previous_score is not None else None,
             'payload': l.payload,
-            'used_dda': l.used_dda if hasattr(l, 'used_dda') else True
+            'used_dda': l.used_dda if hasattr(l, 'used_dda') else True,
+            'topic_levels': l.topic_levels if l.topic_levels else {}
         })
 
     if len(logs) == 0:
@@ -92,6 +145,19 @@ async def analyze(input: AnalysisInput):
     summary: Dict = {}
     summary['total_restarts'] = len(df)
     summary['by_difficulty'] = df['difficulty'].value_counts().to_dict()
+    
+    # NEW: Topic distribution
+    summary['by_topic'] = df['topic'].value_counts().to_dict()
+    
+    # NEW: Average topic level from latest topic_levels
+    all_topic_levels = []
+    for tl in df['topic_levels']:
+        if tl and isinstance(tl, dict):
+            all_topic_levels.extend(tl.values())
+    if all_topic_levels:
+        summary['avg_topic_level'] = float(np.mean(all_topic_levels))
+        summary['max_topic_level'] = int(np.max(all_topic_levels))
+    
     if 'previous_score' in df.columns:
         summary['avg_previous_score'] = df['previous_score'].dropna().mean() if not df['previous_score'].dropna().empty else None
         summary['avg_previous_score_by_difficulty'] = df.groupby('difficulty')['previous_score'].mean().dropna().to_dict()
@@ -114,6 +180,20 @@ async def analyze(input: AnalysisInput):
         graphs['difficulty_pie'] = _plot_to_base64(fig1)
     except Exception:
         graphs['difficulty_pie'] = ''
+
+    # NEW: Pie chart for topics
+    try:
+        topic_counts = df['topic'].value_counts()
+        if not topic_counts.empty:
+            fig_topic, ax_topic = plt.subplots(figsize=(6,4))
+            topic_counts.plot.pie(ax=ax_topic, autopct='%1.1f%%', startangle=90, colormap='Set3')
+            ax_topic.set_ylabel('')
+            ax_topic.set_title('Restart by Topic')
+            graphs['topic_pie'] = _plot_to_base64(fig_topic)
+        else:
+            graphs['topic_pie'] = ''
+    except Exception:
+        graphs['topic_pie'] = ''
 
     # Time series: previous_score over time
     try:
@@ -152,3 +232,4 @@ async def clear_data(clear_q_table: bool = True):
         except Exception:
             pass
     return {"cleared": {"q_table": bool(clear_q_table)}}
+

@@ -1,5 +1,5 @@
 ﻿from pydantic import BaseModel
-from typing import List, Optional, Any
+from typing import List, Optional, Any, Dict
 
 class ExamLog(BaseModel):
     """
@@ -17,6 +17,7 @@ class DDAInput(BaseModel):
     """
     user_id: str
     session_logs: List[ExamLog]
+    topic_levels: Optional[Dict[str, int]] = None  # Track level per topik
 
 class DDAResponse(BaseModel):
     """
@@ -24,6 +25,7 @@ class DDAResponse(BaseModel):
     """
     next_difficulty: str
     next_topic: str
+    recommended_topic_level: Optional[int] = None
 
 
 class RestartLog(BaseModel):
@@ -33,6 +35,9 @@ class RestartLog(BaseModel):
     previous_score: Optional[float] = None
     payload: Optional[List[Any]] = []
     used_dda: Optional[bool] = True
+    dda_topic: Optional[str] = None
+    non_dda_topic: Optional[str] = None
+    topic_levels: Optional[Dict[str, int]] = None  # Snapshot topik levels saat restart
 
 class AnalysisInput(BaseModel):
     workout_id: Optional[int] = None
